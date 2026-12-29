@@ -17,6 +17,10 @@ final class LaufModell {
     var lautstaerke: Double { didSet { sichern() } }
     var ansagen: Bool { didSet { sichern() } }
 
+    var plan: Intervallplan {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(plan), forKey: "intervalle") }
+    }
+
     // Pulsoid
     var clientID: String { didSet { UserDefaults.standard.set(clientID, forKey: "clientID") } }
     private(set) var verbindetPulsoid = false
@@ -28,6 +32,8 @@ final class LaufModell {
     // Simulation: Puls per Schieber statt Sensor
     var simulation = false
     var simPuls = 120.0
+    var simSteht = false
+    var simSteigung = 0.0
 
     // Anzeige
     private(set) var laeuft = false
@@ -38,6 +44,8 @@ final class LaufModell {
     private(set) var regler: TaktRegler
     private(set) var verlauf: [Punkt] = []
     private(set) var protokoll: URL?
+    private(set) var steigung = 0.0           // %
+    private(set) var uhrwerk: Intervalluhr?
     private(set) var vorhersage: Double?      // erwarteter Puls in 40 s
     private(set) var lernmodell = Lernmodell()
     var meldung: String?
@@ -46,6 +54,11 @@ final class LaufModell {
     @ObservationIgnored private let strom = PulsoidStrom()
     @ObservationIgnored private let schrittzaehler = CMPedometer()
     @ObservationIgnored private let hoehenmesser = CMAltimeter()
+    @ObservationIgnored private let bewegung = CMMotionManager()
+    @ObservationIgnored private var stehmelder = Stehmelder()
+    @ObservationIgnored private var ruck = 1.0              // Beschleunigung in g, geglättet
+    @ObservationIgnored private var steigungsmesser = Steigungsmesser()
+    @ObservationIgnored private var letzterBerg = Date.distantPast
     @ObservationIgnored private let startNetz = PulsNetz(gewichte: StartGewichte.werte)
     @ObservationIgnored private var daten = Verlaufsdaten()
     @ObservationIgnored private var tempo: Double?          // m/s
@@ -67,6 +80,8 @@ final class LaufModell {
         grundTakt = takt
         lautstaerke = d.object(forKey: "lautstaerke") as? Double ?? 0.6
         ansagen = d.object(forKey: "ansagen") as? Bool ?? true
+        plan = d.data(forKey: "intervalle").flatMap { try? JSONDecoder().decode(Intervallplan.self, from: $0) }
+            ?? Intervallplan()
         clientID = d.string(forKey: "clientID") ?? "e07656d4-f666-4452-ab42-71e2dadc62ee"
         token = d.string(forKey: "token")
         var e = TaktRegler.Einstellungen()
@@ -124,7 +139,10 @@ final class LaufModell {
         verlauf = []; protokoll = nil
         vorhersage = nil; daten = Verlaufsdaten(); tempo = nil; hoehe = 0
         lernmodell.laufBeginnt()
-        zeilen = ["sekunde;puls_roh;puls_gefiltert;takt;schrittfrequenz;phase;ton;vorhersage_40s;tempo_ms;hoehe_m"]
+        stehmelder = Stehmelder(); ruck = 1; steigungsmesser = Steigungsmesser(); steigung = 0
+        letzterBerg = .distantPast; simSteht = false
+        uhrwerk = plan.aktiv ? Intervalluhr(plan) : nil
+        zeilen = ["sekunde;puls_roh;puls_gefiltert;takt;schrittfrequenz;phase;ton;vorhersage_40s;tempo_ms;hoehe_m;steigung;steht;ruck_g"]
         pulsWarWeg = false
 
         do {
@@ -142,6 +160,7 @@ final class LaufModell {
         laeuft = true
         if !simulation {
             schritteMessen()
+            bewegungMessen()
             if let token { strom.start(token: token) }
         }
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -158,6 +177,7 @@ final class LaufModell {
         uhr?.invalidate(); uhr = nil
         schrittzaehler.stopUpdates()
         hoehenmesser.stopRelativeAltitudeUpdates()
+        bewegung.stopDeviceMotionUpdates()
         if !simulation {
             lernmodell.laufEndet(am: startzeit)
             netzSpeichern()
@@ -191,29 +211,50 @@ final class LaufModell {
         if jetzt.timeIntervalSince(letzterSchritt) > 15 { schrittfrequenz = nil; tempo = nil }
 
         let vorher = regler.phase
-        let tonVorher = regler.tonAn
-        vorhersage = simulation ? nil : vorhersagen()
-        regler.schritt(dt: dt, schrittfrequenz: schrittfrequenz, vorhersage: vorhersage)
+        let steht = simulation ? simSteht : stehmelder.steht
+        if steht { schrittfrequenz = nil; tempo = nil }
+        steigungsmesser.neu(hoehe: hoehe, tempo: steht ? 0 : tempo ?? 0)
+        steigung = simulation ? simSteigung : steigungsmesser.prozent
+        var lage = Lage(steht: steht, steigung: steigung)
+        let ereignisse = uhrwerk?.schritt(dt: dt, steht: steht, puls: regler.pulsFehlt ? nil : regler.pulsGefiltert) ?? []
+        if let uhrwerk { lage.betrieb = uhrwerk.betrieb(grundTakt: grundTakt) }
+
+        let tonVorher = regler.tonAn, bergVorher = regler.bergauf
+        vorhersage = simulation ? nil : vorhersagen(steht: steht)
+        regler.schritt(dt: dt, schrittfrequenz: schrittfrequenz, vorhersage: vorhersage, lage: lage)
         ton.setze(takt: regler.takt, lautstaerke: lautstaerke, klickt: regler.tonAn)
         ton.neuStartenFallsNoetig()
-        ansagenPruefen(vorher: vorher, tonVorher: tonVorher, jetzt: jetzt)
+        if !ereignisse.isEmpty {
+            intervallAnsagen(ereignisse)
+        } else if regler.bergauf, !bergVorher, !steht, regler.phase == .joggen || regler.phase == .einlaufen,
+                  let p = regler.pulsGefiltert, p > zielPuls - 5, jetzt.timeIntervalSince(letzterBerg) > 60 {
+            letzterBerg = jetzt
+            sage("Es geht bergauf. Kleinere Schritte.")
+        } else if !steht {
+            ansagenPruefen(vorher: vorher, tonVorher: tonVorher, jetzt: jetzt)
+        }
 
         if sekunden % 5 == 0, let p = regler.pulsGefiltert, !regler.pulsFehlt, verlauf.last?.id != sekunden {
             verlauf.append(Punkt(id: sekunden, puls: p))
         }
         zeilen.append([String(sekunden), text(puls), text(regler.pulsGefiltert), text(regler.takt),
                        text(schrittfrequenz), regler.phase.rawValue, regler.tonAn ? "1" : "0",
-                       text(vorhersage), text(tempo), text(hoehe)].joined(separator: ";"))
-        if zeilen.count % 60 == 0 { protokollSpeichern() }
+                       text(vorhersage), text(tempo), text(hoehe),
+                       text(steigung), steht ? "1" : "0", String(format: "%.2f", ruck)].joined(separator: ";"))
+        if zeilen.count % 60 == 0 {
+            protokollSpeichern()
+            // Falls die App vor dem Stopp beendet wird, ist der Lauf trotzdem gelernt.
+            if !simulation { netzSpeichern(lernmodell.zwischenstand(am: startzeit)) }
+        }
     }
 
     private func ansagenPruefen(vorher: TaktRegler.Phase, tonVorher: Bool, jetzt: Date) {
         let pause = jetzt.timeIntervalSince(letzteAnsage)
         if vorher != regler.phase {
             switch regler.phase {
-            case .gehen: sage("Puls zu hoch. Jetzt gehen.")
-            case .joggen: sage(vorher == .gehen ? "Locker weiterjoggen." : "Eingelaufen. Folge dem Takt.")
-            case .einlaufen: break
+            case .gehen: if uhrwerk?.plan.pauseGehen != true || uhrwerk?.abschnitt.istLocker != true { sage("Puls zu hoch. Jetzt gehen.") }
+            case .joggen: if vorher == .gehen { sage("Locker weiterjoggen.") }
+            case .einlaufen, .schnell: break
             }
         } else if regler.pulsFehlt, !pulsWarWeg, sekunden > 40 {
             pulsWarWeg = true
@@ -228,22 +269,54 @@ final class LaufModell {
         }
     }
 
+    private func intervallAnsagen(_ ereignisse: [Intervalluhr.Ereignis]) {
+        var texte: [String] = []
+        for e in ereignisse {
+            switch e {
+            case .gleichSchnell: texte.append("Gleich schnell.")
+            case .pulsZuHoch: texte.append("Puls sehr hoch.")
+            case .beginnt(.schnell(let n)): texte.append("Schnell. \(n) von \(plan.anzahl).")
+            case .beginnt(.locker): texte.append(plan.pauseGehen ? "Pause, gehen." : "Locker.")
+            case .beginnt(.auslaufen): texte.append("Geschafft. Locker auslaufen.")
+            case .beginnt(.fertig): texte.append("Training fertig. Du kannst stoppen.")
+            case .beginnt(.einlaufen): break
+            }
+        }
+        if !texte.isEmpty { sage(texte.joined(separator: " ")) }
+    }
+
+    /// Bewegung des iPhones, 20x pro Sekunde. Stillstand = kaum Beschleunigung.
+    private func bewegungMessen() {
+        guard bewegung.isDeviceMotionAvailable else { return }
+        bewegung.deviceMotionUpdateInterval = 0.05
+        bewegung.startDeviceMotionUpdates(to: .main) { [weak self] d, _ in
+            guard let a = d?.userAcceleration else { return }
+            let betrag = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.ruck += (betrag - self.ruck) * 0.05        // ca. 1 s glätten
+                self.stehmelder.neu(bewegung: self.ruck, dt: 0.05)
+            }
+        }
+    }
+
     /// Füttert das Netz. Liefert den erwarteten Puls in 40 s.
-    private func vorhersagen() -> Double? {
+    private func vorhersagen(steht: Bool) -> Double? {
         guard !regler.pulsFehlt, let p = regler.pulsGefiltert else { return nil }
-        let schritte = schrittfrequenz ?? regler.takt
+        let schritte = steht ? 0 : schrittfrequenz ?? regler.takt
         // Ohne Tempo vom Schrittzähler: grob aus der Schrittfrequenz schätzen
-        let v = tempo ?? (schritte > 125 ? schritte / 156 * 2.2 : schritte / 112 * 1.35)
+        let v = steht ? 0 : tempo ?? (schritte > 125 ? schritte / 156 * 2.2 : schritte / 112 * 1.35)
         daten.neu(puls: p, takt: schritte, tempo: v, hoehe: hoehe)
-        return lernmodell.schritt(zeit: sekunden, puls: p, eingaenge: daten.eingaenge, start: startNetz)
+        let lage = steht ? 2 : regler.phase == .schnell ? 3 : regler.phase == .gehen ? 1 : 0
+        return lernmodell.schritt(zeit: sekunden, puls: p, eingaenge: daten.eingaenge, lage: lage, start: startNetz)
     }
 
     private static var netzDatei: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("pulsnetz.json")
     }
 
-    private func netzSpeichern() {
-        do { try JSONEncoder().encode(lernmodell).write(to: Self.netzDatei, options: .atomic) }
+    private func netzSpeichern(_ stand: Lernmodell? = nil) {
+        do { try JSONEncoder().encode(stand ?? lernmodell).write(to: Self.netzDatei, options: .atomic) }
         catch { meldung = "Netz nicht gespeichert: \(error.localizedDescription)" }
     }
 

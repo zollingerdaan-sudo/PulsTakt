@@ -9,7 +9,7 @@ import Foundation
 /// Reine Rechenlogik ohne Apple-Frameworks. `schritt` wird 1x pro Sekunde aufgerufen.
 struct TaktRegler {
 
-    enum Phase: String { case einlaufen = "Einlaufen", joggen = "Joggen", gehen = "Gehen" }
+    enum Phase: String { case einlaufen = "Einlaufen", joggen = "Joggen", gehen = "Gehen", schnell = "Schnell" }
 
     struct Einstellungen {
         var zielPuls = 148.0          // bpm
@@ -51,6 +51,10 @@ struct TaktRegler {
 
     /// Soll der Takt gerade zu hören sein?
     private(set) var tonAn = true
+    private(set) var steht = false
+    private(set) var bergauf = false
+    private var vorgegeben = false    // Phase kommt vom Intervallplan
+    private var gehSperre = 0.0       // s ohne Gehpause nach einem schnellen Stück
     private var zeitTonWechsel = 0.0
     private var rohwerte: [Double] = []
     private var steigung = 0.0        // bpm pro s, geglättet
@@ -77,14 +81,47 @@ struct TaktRegler {
 
     /// `schrittfrequenz`: gemessene Schritte/min, nil = unbekannt.
     /// `vorhersage`: erwarteter Puls in 40 s, nil = Trend verwenden.
-    mutating func schritt(dt: Double, schrittfrequenz: Double?, vorhersage: Double? = nil) {
+    mutating func schritt(dt: Double, schrittfrequenz: Double?, vorhersage: Double? = nil, lage: Lage = Lage()) {
         alter += dt
+        pulsFehlt = alter > e.pulsVeraltetNach
+        let aktuell = pulsFehlt ? nil : filtern(dt)
+
+        // Stehen (Ampel, Schuhe binden): sofort still, alle Zeiten anhalten
+        if lage.steht {
+            steht = true; tonAn = false
+            zeitZuHoch = 0; zeitAnschlag = 0; zeitTonWechsel = 0; amAnschlag = false
+            return
+        }
+        if steht { steht = false; schonRest = max(schonRest, e.schonzeit) }
+
         zeitInPhase += dt
         schonRest = max(0, schonRest - dt)
-        pulsFehlt = alter > e.pulsVeraltetNach
+        gehSperre = max(0, gehSperre - dt)
+        bergauf = lage.steigung > (bergauf ? 2 : 4)
+
+        switch lage.betrieb {
+        case .schnell(let ziel):
+            if phase != .schnell {
+                if phase == .gehen { takt = e.grundTakt }
+                wechsle(.schnell); vorgegeben = true
+            }
+            tonAn = true
+            takt += max(-dt, min(dt, ziel - takt))
+            return
+        case .gehen:
+            if !(phase == .gehen && vorgegeben) { wechsle(.gehen); vorgegeben = true; takt = e.gehTakt }
+            tonAn = zeitInPhase <= e.gehTon
+            return
+        case .normal:
+            if vorgegeben {
+                wechsle(.joggen); vorgegeben = false
+                takt = e.grundTakt; iAnteil = 0; tonAn = false
+                schonRest = e.schonzeit; gehSperre = 60
+            }
+        }
 
         // Ohne aktuellen Puls: Takt einfrieren, nicht blind weiterregeln.
-        guard !pulsFehlt, let puls = filtern(dt) else {
+        guard let puls = aktuell else {
             if zeitInPhase > e.startTon { tonAn = false }
             zeitZuHoch = 0; zeitAnschlag = 0; amAnschlag = false
             return
@@ -106,7 +143,7 @@ struct TaktRegler {
         // Gehen nur, wenn auch der Puls selbst schon über dem Ziel ist, nicht allein auf Verdacht.
         let erwartet = vorhersage ?? puls + max(-15, min(15, steigung * 20))
         let gehen = puls > e.zielPuls + e.gehenAb || (puls > e.zielPuls + 5 && erwartet > e.zielPuls + e.gehenAb)
-        zeitZuHoch = gehen ? zeitZuHoch + dt : 0
+        zeitZuHoch = gehen && gehSperre == 0 ? zeitZuHoch + dt : 0
         amAnschlag = takt <= e.grundTakt - e.bereich + 0.5 && puls > e.zielPuls + 5
         zeitAnschlag = amAnschlag ? zeitAnschlag + dt : 0
         if zeitZuHoch >= 15 || zeitAnschlag >= 90 {
@@ -141,7 +178,8 @@ struct TaktRegler {
             iAnteil = max(-e.bereich, min(e.bereich, iAnteil))
         }
 
-        let soll = e.grundTakt + max(-e.bereich, min(oben, u))
+        let berg = bergauf ? min(6, lage.steigung - 2) : 0        // bergauf früher bremsen
+        let soll = e.grundTakt + max(-e.bereich, min(oben, u - berg))
         let schrittweite = e.maxAenderung * dt
         takt += max(-schrittweite, min(schrittweite, soll - takt))
     }
@@ -150,10 +188,10 @@ struct TaktRegler {
     private mutating func tonPruefen(_ daneben: Double, dt: Double, schrittfrequenz: Double?) {
         if phase == .einlaufen, zeitInPhase <= e.startTon { tonAn = true; return }
         // Zu tief zählt beim Einlaufen und direkt nach einer Gehpause nicht.
-        let tiefZaehlt = phase == .joggen && schonRest == 0
+        let tiefZaehlt = phase == .joggen && schonRest == 0 && !bergauf
         let soll = tonAn
             ? daneben > e.tonAusOben || (tiefZaehlt && daneben < -e.tonAusUnten)
-            : daneben > e.tonAnOben || (tiefZaehlt && daneben < -e.tonAnUnten)
+            : daneben > e.tonAnOben - (bergauf ? 3 : 0) || (tiefZaehlt && daneben < -e.tonAnUnten)
         zeitTonWechsel = soll == tonAn ? 0 : zeitTonWechsel + dt
         guard zeitTonWechsel >= e.tonVerzoegerung else { return }
         zeitTonWechsel = 0

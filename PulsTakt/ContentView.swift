@@ -19,8 +19,11 @@ struct ContentView: View {
                 if modell.simulation {
                     Section("Simulierter Puls: \(Int(modell.simPuls)) bpm") {
                         Slider(value: $modell.simPuls, in: 60...200, step: 1)
+                        Toggle("Ich stehe", isOn: $modell.simSteht)
+                        Stepper("Steigung: \(Int(modell.simSteigung)) %", value: $modell.simSteigung, in: 0...12, step: 1)
                     }
                 }
+                if !modell.laeuft { intervalle }
                 if !modell.laeuft { pulsoid }
                 einstellungen
                 if !modell.laeuft { netz }
@@ -34,7 +37,7 @@ struct ContentView: View {
 
     private var anzeige: some View {
         VStack(spacing: 12) {
-            Text(modell.laeuft ? modell.regler.phase.rawValue : "Bereit")
+            Text(titel)
                 .font(.headline)
                 .foregroundStyle(modell.regler.phase == .gehen && modell.laeuft ? Color.orange : Color.secondary)
             HStack {
@@ -43,7 +46,12 @@ struct ContentView: View {
                 wert(modell.schrittfrequenz.map { "\(Int($0.rounded()))" } ?? "–", "Schritte/min")
             }
             if modell.laeuft {
+                if let intervall { Text(intervall).font(.title3.bold()).monospacedDigit() }
                 Text(tonText).font(.subheadline).foregroundStyle(.secondary)
+                if modell.regler.bergauf {
+                    Label("Bergauf, \(Int(modell.steigung.rounded())) %", systemImage: "arrow.up.right")
+                        .font(.subheadline)
+                }
             }
             Text("\(zeit)  ·  \(String(format: "%.2f", modell.distanz / 1000)) km")
                 .monospacedDigit()
@@ -52,7 +60,25 @@ struct ContentView: View {
         .padding(.vertical, 8)
     }
 
+    private var titel: String {
+        guard modell.laeuft else { return "Bereit" }
+        return modell.regler.steht ? "Pause, du stehst" : modell.regler.phase.rawValue
+    }
+
+    private var intervall: String? {
+        guard let u = modell.uhrwerk else { return nil }
+        let rest = String(format: "%d:%02d", Int(u.rest) / 60, Int(u.rest) % 60)
+        switch u.abschnitt {
+        case .einlaufen: return "Einlaufen · \(rest)"
+        case .schnell(let n): return "Schnell \(n)/\(u.plan.anzahl) · \(rest)"
+        case .locker(let n): return "Pause \(n)/\(u.plan.anzahl - 1) · \(rest)"
+        case .auslaufen: return "Auslaufen · \(rest)"
+        case .fertig: return "Training fertig"
+        }
+    }
+
     private var tonText: String {
+        if modell.regler.steht { return "Takt pausiert" }
         let ton = modell.regler.tonAn ? "Takt an" : "Still, Puls passt"
         guard let v = modell.vorhersage else { return ton }
         return "\(ton)  ·  in 40 s etwa \(Int(v.rounded())) bpm"
@@ -103,6 +129,28 @@ struct ContentView: View {
         }
     }
 
+    private var intervalle: some View {
+        Section {
+            Toggle("Intervalle", isOn: $modell.plan.aktiv)
+            if modell.plan.aktiv {
+                Stepper("Einlaufen: \(minuten(modell.plan.einlaufen))", value: $modell.plan.einlaufen, in: 0...1200, step: 60)
+                Stepper("Anzahl schnell: \(modell.plan.anzahl)", value: $modell.plan.anzahl, in: 1...15)
+                Stepper("Schnell: \(minuten(modell.plan.schnell))", value: $modell.plan.schnell, in: 20...600, step: 10)
+                Stepper("Pause: \(minuten(modell.plan.locker))", value: $modell.plan.locker, in: 20...600, step: 10)
+                Stepper("Auslaufen: \(minuten(modell.plan.auslaufen))", value: $modell.plan.auslaufen, in: 0...1200, step: 60)
+                Stepper("Takt schnell: \(Int(modell.grundTakt + modell.plan.plusTakt))/min", value: $modell.plan.plusTakt, in: 0...24, step: 2)
+                Stepper("Abbruch ab Puls: \(Int(modell.plan.maxPuls))", value: $modell.plan.maxPuls, in: 160...195, step: 1)
+                Toggle("In der Pause gehen", isOn: $modell.plan.pauseGehen)
+            }
+        } header: {
+            Text("Intervalle")
+        } footer: {
+            if modell.plan.aktiv { Text("Total \(minuten(modell.plan.dauer)) min") }
+        }
+    }
+
+    private func minuten(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
+
     private var pulsoid: some View {
         Section("Pulsoid") {
             if modell.verbunden {
@@ -134,7 +182,7 @@ struct ContentView: View {
         Section("Neuronales Netz") {
             let laeufe = modell.lernmodell.laeufe
             if laeufe.isEmpty {
-                Text("Startet mit simulierten Läufen. Ab deinem ersten Lauf über 5 min lernt es dazu.")
+                Text("Startet mit simulierten und echten Läufen anderer. Ab deinem ersten Lauf über 5 min lernt es dazu.")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 Text("Fehler der 40-s-Vorhersage pro Lauf (bpm)").font(.footnote).foregroundStyle(.secondary)
@@ -143,6 +191,9 @@ struct ContentView: View {
                         LineMark(x: .value("Lauf", nr + 1), y: .value("bpm", lauf.fehlerStart),
                                  series: .value("Netz", "Startnetz"))
                             .foregroundStyle(by: .value("Netz", "Startnetz"))
+                        LineMark(x: .value("Lauf", nr + 1), y: .value("bpm", lauf.fehlerTrend),
+                                 series: .value("Netz", "Trend"))
+                            .foregroundStyle(by: .value("Netz", "Trend"))
                         LineMark(x: .value("Lauf", nr + 1), y: .value("bpm", lauf.fehlerEigen),
                                  series: .value("Netz", "Dein Netz"))
                             .foregroundStyle(by: .value("Netz", "Dein Netz"))
@@ -150,7 +201,7 @@ struct ContentView: View {
                     .symbol(.circle)
                 }
                 .frame(height: 160)
-                LabeledContent("Benutzt wird", value: modell.lernmodell.eigenAktiv ? "dein Netz" : "das Startnetz")
+                LabeledContent("Benutzt wird", value: modell.lernmodell.quelle.rawValue)
                 Button("Netz zurücksetzen", role: .destructive) { modell.netzZuruecksetzen() }
             }
         }

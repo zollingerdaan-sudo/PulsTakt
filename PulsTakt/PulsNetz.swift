@@ -1,9 +1,9 @@
 import Foundation
 
-/// Kleines neuronales Netz (10 -> 16 -> 8 -> 1, tanh). Sagt voraus, um wie viel
+/// Kleines neuronales Netz (13 -> 16 -> 8 -> 1, tanh). Sagt voraus, um wie viel
 /// sich der Puls in den nächsten 40 s ändert (Ausgang in 10 bpm).
 struct PulsNetz: Codable {
-    static let schichten = [10, 16, 8, 1]
+    static let schichten = [13, 16, 8, 1]
     static var anzahl: Int {
         zip(schichten, schichten.dropFirst()).reduce(0) { $0 + ($1.0 + 1) * $1.1 }
     }
@@ -60,10 +60,15 @@ struct PulsNetz: Codable {
 struct Verlaufsdaten {
     private var puls: [Double] = [], takt: [Double] = [], tempo: [Double] = [], hoehe: [Double] = []
     private(set) var sekunden = 0
+    // Langsame Mittel (ca. 5 min): Was ist für DIESE Person bei diesem Lauf normal?
+    private var pulsLang = 0.0, tempoLang = 0.0, taktLang = 0.0
 
     /// Einmal pro Sekunde. `tempo` in m/s, `hoehe` in m relativ zum Start.
     mutating func neu(puls p: Double, takt t: Double, tempo v: Double, hoehe h: Double) {
         sekunden += 1
+        let a = max(1 / 300, 1 / Double(sekunden))
+        pulsLang += (p - pulsLang) * a
+        if v > 0.5 { tempoLang += (v - tempoLang) * a; taktLang += (t - taktLang) * a }
         func rein(_ a: inout [Double], _ x: Double) { a.append(x); if a.count > 60 { a.removeFirst() } }
         rein(&puls, p); rein(&takt, t); rein(&tempo, v); rein(&hoehe, h)
     }
@@ -80,7 +85,10 @@ struct Verlaufsdaten {
                  (mittel(tempo, 60) - 2.2) / 0.6,
                  (h - hoehe[hoehe.count - 20]) / 2,
                  (h - hoehe[0]) / 4,
-                 Double(min(sekunden, 3600)) / 1800 - 1]
+                 Double(min(sekunden, 3600)) / 1800 - 1,
+                 (p - pulsLang) / 15,
+                 (mittel(tempo, 15) - tempoLang) / 0.5,
+                 (mittel(takt, 15) - taktLang) / 15]
         return x.map { max(-3, min(3, $0)) }
     }
 }
@@ -88,10 +96,14 @@ struct Verlaufsdaten {
 /// Das Netz samt Lernen aus den eigenen Läufen.
 struct Lernmodell: Codable {
     struct Beispiel: Codable { var x: [Double]; var y: Double }
-    struct Lauf: Codable { var datum: Date; var fehlerStart: Double; var fehlerEigen: Double; var beispiele: [Beispiel] }
+    struct Lauf: Codable { var datum: Date; var fehlerTrend: Double; var fehlerStart: Double; var fehlerEigen: Double; var beispiele: [Beispiel] }
 
     static let horizont = 40
     static let maxLaeufe = 10
+
+    /// Nach Änderungen am Training erhöhen, dann beginnt das Lernen neu.
+    static let aktuelleVersion = 3
+    private(set) var version = Lernmodell.aktuelleVersion
 
     private(set) var eigen: PulsNetz
     private(set) var laeufe: [Lauf] = []
@@ -100,43 +112,70 @@ struct Lernmodell: Codable {
     init(gewichte: [Double]) { eigen = PulsNetz(gewichte: gewichte) }
 
     // Laufender Lauf (wird nicht gespeichert)
-    private var offen: [(zeit: Int, puls: Double, x: [Double], start: Double, eigen: Double)] = []
+    private var offen: [(zeit: Int, puls: Double, x: [Double], trend: Double, start: Double, eigen: Double)] = []
     private var neue: [Beispiel] = []
-    private var summeStart = 0.0, summeEigen = 0.0
+    private var letzteLage = 0
+    private var summeTrend = 0.0, summeStart = 0.0, summeEigen = 0.0
     private var zufall: UInt64 = 88172645463325252
-    private enum CodingKeys: String, CodingKey { case eigen, laeufe }
+    private enum CodingKeys: String, CodingKey { case version, eigen, laeufe }
 
-    /// Das eigene Netz zählt erst, wenn es in den letzten Läufen besser war als das Startnetz.
-    var eigenAktiv: Bool {
+    enum Quelle: String { case mischung = "Startnetz + Trend", trend = "einfacher Trend", start = "Startnetz", eigen = "dein Netz" }
+
+    /// Benutzt wird, was in den letzten 3 Läufen am besten getroffen hat.
+    /// Vor dem ersten Lauf vorsichtig: Mittel aus Startnetz und einfachem Trend.
+    var quelle: Quelle {
         let l = laeufe.suffix(3)
-        guard !l.isEmpty else { return false }
-        return l.reduce(0) { $0 + $1.fehlerEigen } < l.reduce(0) { $0 + $1.fehlerStart }
+        guard !l.isEmpty else { return .mischung }
+        func summe(_ f: (Lauf) -> Double) -> Double { l.reduce(0) { $0 + f($1) } }
+        let werte: [(Quelle, Double)] = [(.eigen, summe { $0.fehlerEigen }), (.start, summe { $0.fehlerStart }),
+                                         (.trend, summe { $0.fehlerTrend })]
+        return werte.min { $0.1 < $1.1 }!.0
     }
 
-    mutating func laufBeginnt() { offen = []; neue = []; summeStart = 0; summeEigen = 0 }
+    /// Einfacher Trend: Anstieg der letzten 20 s fortgesetzt (in 10 bpm).
+    static func trend(_ x: [Double]) -> Double { 0.75 * x[1] }
+
+    mutating func laufBeginnt() { offen = []; neue = []; summeTrend = 0; summeStart = 0; summeEigen = 0 }
 
     /// Einmal pro Sekunde mit aktuellem Puls. Liefert den erwarteten Puls in 40 s.
-    mutating func schritt(zeit: Int, puls: Double, eingaenge x: [Double]?, start: PulsNetz) -> Double? {
+    /// `lage`: 0 joggen, 1 gehen, 2 stehen, 3 schnell. Wechselt sie, werden offene
+    /// Vorhersagen verworfen: Das Netz soll lernen, was passiert, wenn man SO weitermacht.
+    mutating func schritt(zeit: Int, puls: Double, eingaenge x: [Double]?, lage: Int, start: PulsNetz) -> Double? {
+        if lage != letzteLage { offen = []; letzteLage = lage }
         while let o = offen.first, zeit - o.zeit >= Self.horizont {
             offen.removeFirst()
             guard zeit - o.zeit <= Self.horizont + 3 else { continue }
             let y = max(-4, min(4, (puls - o.puls) / 10))
-            summeStart += abs(o.start - y); summeEigen += abs(o.eigen - y)
+            summeTrend += abs(o.trend - y); summeStart += abs(o.start - y); summeEigen += abs(o.eigen - y)
             neue.append(Beispiel(x: o.x, y: y))
             lerne()
         }
         guard let x else { return nil }
-        let a = start.ausgang(x), b = eigen.ausgang(x)
-        if zeit % 5 == 0 { offen.append((zeit, puls, x, a, b)) }
-        return puls + max(-30, min(30, 10 * (eigenAktiv ? b : a)))
+        let t = Self.trend(x), a = start.ausgang(x), b = eigen.ausgang(x)
+        if zeit % 5 == 0 { offen.append((zeit, puls, x, t, a, b)) }
+        let wahl: Double
+        switch quelle {
+        case .mischung: wahl = (t + a) / 2
+        case .trend: wahl = t
+        case .start: wahl = a
+        case .eigen: wahl = b
+        }
+        return puls + max(-30, min(30, 10 * wahl))
     }
 
-    mutating func laufEndet(am datum: Date) {
+    /// Kopie mit dem bisherigen Lauf, zum Sichern, falls die App vor dem Stopp beendet wird.
+    func zwischenstand(am datum: Date) -> Lernmodell {
+        var k = self
+        k.laufEndet(am: datum, nacharbeiten: false)
+        return k
+    }
+
+    mutating func laufEndet(am datum: Date, nacharbeiten: Bool = true) {
         guard neue.count >= 60 else { laufBeginnt(); return }      // unter ~5 min nicht werten
         let n = Double(neue.count) / 10
-        laeufe.append(Lauf(datum: datum, fehlerStart: summeStart / n, fehlerEigen: summeEigen / n, beispiele: neue))
+        laeufe.append(Lauf(datum: datum, fehlerTrend: summeTrend / n, fehlerStart: summeStart / n, fehlerEigen: summeEigen / n, beispiele: neue))
         if laeufe.count > Self.maxLaeufe { laeufe.removeFirst() }
-        for _ in 0..<(neue.count * 3) { lerne() }                  // nacharbeiten
+        if nacharbeiten { for _ in 0..<(neue.count * 3) { lerne() } }
         laufBeginnt()
     }
 
