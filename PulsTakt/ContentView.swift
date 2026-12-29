@@ -1,0 +1,136 @@
+import Charts
+import SwiftUI
+
+struct ContentView: View {
+    @Bindable var modell: LaufModell
+    @Environment(\.openURL) private var oeffnen
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section { anzeige }
+                if modell.verlauf.count > 1 {
+                    Section("Pulsverlauf") { diagramm }
+                }
+                if let meldung = modell.meldung {
+                    Section { Text(meldung).foregroundStyle(.red) }
+                }
+                Section { startKnopf }
+                if modell.simulation {
+                    Section("Simulierter Puls: \(Int(modell.simPuls)) bpm") {
+                        Slider(value: $modell.simPuls, in: 60...200, step: 1)
+                    }
+                }
+                if !modell.laeuft { pulsoid }
+                einstellungen
+                if let datei = modell.protokoll, !modell.laeuft {
+                    Section { ShareLink("Protokoll (CSV) teilen", item: datei) }
+                }
+            }
+            .navigationTitle("PulsTakt")
+        }
+    }
+
+    private var anzeige: some View {
+        VStack(spacing: 12) {
+            Text(modell.laeuft ? modell.regler.phase.rawValue : "Bereit")
+                .font(.headline)
+                .foregroundStyle(modell.regler.phase == .gehen && modell.laeuft ? Color.orange : Color.secondary)
+            HStack {
+                wert(pulsText, "Puls")
+                wert(modell.laeuft ? "\(Int(modell.regler.takt.rounded()))" : "–", "Takt/min")
+                wert(modell.schrittfrequenz.map { "\(Int($0.rounded()))" } ?? "–", "Schritte/min")
+            }
+            Text("\(zeit)  ·  \(String(format: "%.2f", modell.distanz / 1000)) km")
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+    }
+
+    private var pulsText: String {
+        guard modell.laeuft, !modell.regler.pulsFehlt, let puls = modell.puls else { return "–" }
+        return "\(Int(puls.rounded()))"
+    }
+
+    private var zeit: String {
+        String(format: "%d:%02d", modell.sekunden / 60, modell.sekunden % 60)
+    }
+
+    private func wert(_ zahl: String, _ name: String) -> some View {
+        VStack {
+            Text(zahl).font(.system(size: 44, weight: .bold)).monospacedDigit()
+            Text(name).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var diagramm: some View {
+        Chart {
+            ForEach(modell.verlauf) { punkt in
+                LineMark(x: .value("Minute", Double(punkt.id) / 60),
+                         y: .value("Puls", punkt.puls))
+            }
+            RuleMark(y: .value("Ziel", modell.zielPuls))
+                .foregroundStyle(.green)
+        }
+        .chartYScale(domain: 60...210)
+        .chartXAxisLabel("min")
+        .frame(height: 180)
+    }
+
+    private var startKnopf: some View {
+        Button {
+            if modell.laeuft {
+                modell.stopp()
+            } else {
+                modell.start()
+            }
+        } label: {
+            Text(modell.laeuft ? "Stopp" : "Start")
+                .font(.title2.bold())
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var pulsoid: some View {
+        Section("Pulsoid") {
+            if modell.verbunden {
+                Label("Verbunden", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Button("Trennen", role: .destructive) { modell.pulsoidTrennen() }
+            } else if modell.verbindetPulsoid {
+                if let code = modell.anmeldeCode, let url = modell.anmeldeURL {
+                    LabeledContent("Code", value: code)
+                    Button("Im Browser erlauben") { oeffnen(url) }
+                    ShareLink("Link teilen", item: url)
+                }
+                HStack {
+                    ProgressView()
+                    Text("Warte auf Freigabe …").foregroundStyle(.secondary)
+                }
+            } else {
+                TextField("Client-ID", text: $modell.clientID)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Mit Pulsoid verbinden") {
+                    Task { await modell.pulsoidVerbinden() }
+                }
+                .disabled(modell.clientID.isEmpty)
+            }
+        }
+    }
+
+    private var einstellungen: some View {
+        Section("Einstellungen") {
+            Stepper("Zielpuls: \(Int(modell.zielPuls)) bpm", value: $modell.zielPuls, in: 110...180, step: 2)
+            Stepper("Grundtakt: \(Int(modell.grundTakt))/min", value: $modell.grundTakt, in: 136...184, step: 2)
+            VStack(alignment: .leading) {
+                Text("Lautstärke Takt")
+                Slider(value: $modell.lautstaerke, in: 0.05...1)
+            }
+            Toggle("Ansagen", isOn: $modell.ansagen)
+            Toggle("Simulation (ohne AirPods)", isOn: $modell.simulation)
+                .disabled(modell.laeuft)
+        }
+    }
+}
