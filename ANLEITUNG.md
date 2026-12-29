@@ -5,9 +5,10 @@ Kein Internet, kein Abo und keine andere App nötig.
 
 ## Installieren (Windows)
 1. GitHub baut die App bei jeder Änderung: Tab «Actions», neuster grüner Lauf, unten «PulsTakt-IPA» herunterladen und entpacken.
-2. Impactor von https://github.com/claration/impactor/releases installieren (iTunes von Apple muss installiert sein).
+2. iloader von https://github.com/nab138/iloader/releases installieren (iTunes von Apple muss installiert sein).
    Sideloadly geht nicht: Es schaltet die Health-Berechtigung nicht frei.
-3. iPhone per Kabel verbinden, in Impactor mit der Apple-ID anmelden, PulsTakt.ipa öffnen, installieren.
+3. iPhone per Kabel verbinden, in iloader mit der Apple-ID anmelden, «Import IPA» wählen, PulsTakt.ipa öffnen.
+   Fehler 503 bei der Anmeldung: in den Einstellungen von iloader einen anderen Anisette-Server wählen.
 4. iPhone: Einstellungen > Allgemein > VPN & Geräteverwaltung > der Apple-ID vertrauen. Entwicklermodus an.
 
 Mit einer Gratis-Apple-ID läuft die App 7 Tage und muss danach erneuert werden.
