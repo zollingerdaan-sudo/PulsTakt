@@ -21,14 +21,6 @@ final class LaufModell {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(plan), forKey: "intervalle") }
     }
 
-    // Pulsoid
-    var clientID: String { didSet { UserDefaults.standard.set(clientID, forKey: "clientID") } }
-    private(set) var verbindetPulsoid = false
-    private(set) var anmeldeCode: String?
-    private(set) var anmeldeURL: URL?
-    private var token: String? { didSet { UserDefaults.standard.set(token, forKey: "token") } }
-    var verbunden: Bool { token != nil }
-
     // Simulation: Puls per Schieber statt Sensor
     var simulation = false
     var simPuls = 120.0
@@ -37,6 +29,7 @@ final class LaufModell {
 
     // Anzeige
     private(set) var laeuft = false
+    private(set) var startet = false
     private(set) var sekunden = 0
     private(set) var puls: Double?
     private(set) var schrittfrequenz: Double?
@@ -51,7 +44,7 @@ final class LaufModell {
     var meldung: String?
 
     @ObservationIgnored private let ton = TaktTon()
-    @ObservationIgnored private let strom = PulsoidStrom()
+    @ObservationIgnored private let training = Training()
     @ObservationIgnored private let schrittzaehler = CMPedometer()
     @ObservationIgnored private let hoehenmesser = CMAltimeter()
     @ObservationIgnored private let bewegung = CMMotionManager()
@@ -68,7 +61,6 @@ final class LaufModell {
     @ObservationIgnored private var letzterTakt = Date()
     @ObservationIgnored private var letzterSchritt = Date.distantPast
     @ObservationIgnored private var letzteAnsage = Date.distantPast
-    @ObservationIgnored private var letzteVerbindung = Date()
     @ObservationIgnored private var pulsWarWeg = false
     @ObservationIgnored private var zeilen: [String] = []
 
@@ -82,8 +74,6 @@ final class LaufModell {
         ansagen = d.object(forKey: "ansagen") as? Bool ?? true
         plan = d.data(forKey: "intervalle").flatMap { try? JSONDecoder().decode(Intervallplan.self, from: $0) }
             ?? Intervallplan()
-        clientID = d.string(forKey: "clientID") ?? "e07656d4-f666-4452-ab42-71e2dadc62ee"
-        token = d.string(forKey: "token")
         var e = TaktRegler.Einstellungen()
         e.zielPuls = ziel
         e.grundTakt = takt
@@ -94,41 +84,21 @@ final class LaufModell {
            m.eigen.gewichte.count == PulsNetz.anzahl {
             lernmodell = m
         }
-        strom.beiPuls = { [weak self] bpm in self?.neuerPuls(bpm) }
-        strom.beiHinweis = { [weak self] text in self?.meldung = text }
-        strom.beiUngueltigemToken = { [weak self] in
-            self?.token = nil
-            self?.meldung = "Pulsoid-Anmeldung ist abgelaufen. Bitte neu verbinden."
+        training.beiPuls = { [weak self] bpm in
+            MainActor.assumeIsolated { self?.neuerPuls(bpm) }
         }
+        training.beiFehler = { [weak self] text in
+            MainActor.assumeIsolated { self?.meldung = text }
+        }
+        // Reste der früheren Pulsoid-Version entfernen
+        d.removeObject(forKey: "token")
+        d.removeObject(forKey: "clientID")
     }
 
-    // MARK: Pulsoid
-
-    func pulsoidVerbinden() async {
-        guard !verbindetPulsoid else { return }
-        let id = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        meldung = nil
-        verbindetPulsoid = true
-        defer { verbindetPulsoid = false; anmeldeCode = nil; anmeldeURL = nil }
-        do {
-            let anmeldung = PulsoidAnmeldung()
-            let sitzung = try await anmeldung.starten(clientID: id)
-            anmeldeCode = sitzung.user_code
-            anmeldeURL = URL(string: sitzung.verification_uri_complete)
-            token = try await anmeldung.warten(auf: sitzung, clientID: id)
-        } catch {
-            meldung = error.localizedDescription
-        }
-    }
-
-    func pulsoidTrennen() { token = nil }
-
-    func start() {
-        guard !laeuft else { return }
-        guard simulation || verbunden else {
-            meldung = "Verbinde zuerst Pulsoid oder schalte die Simulation ein."
-            return
-        }
+    func start() async {
+        guard !laeuft, !startet else { return }
+        startet = true
+        defer { startet = false }
         meldung = nil
 
         var e = TaktRegler.Einstellungen()
@@ -147,6 +117,7 @@ final class LaufModell {
 
         do {
             try ton.start()
+            if !simulation { try await training.start() }
         } catch {
             ton.stopp()
             meldung = "Start fehlgeschlagen: \(error.localizedDescription)"
@@ -156,12 +127,10 @@ final class LaufModell {
         startzeit = Date()
         letzterTakt = startzeit
         letzteAnsage = startzeit
-        letzteVerbindung = startzeit
         laeuft = true
         if !simulation {
             schritteMessen()
             bewegungMessen()
-            if let token { strom.start(token: token) }
         }
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -183,7 +152,7 @@ final class LaufModell {
             netzSpeichern()
         }
         ton.stopp()
-        strom.stopp()
+        if !simulation { training.stopp() }
         protokollSpeichern()
     }
 
@@ -203,11 +172,6 @@ final class LaufModell {
         guard dt > 0 else { return }
 
         if simulation { neuerPuls(simPuls) }
-        // Bleibt der Puls aus (z. B. Funkloch), Verbindung alle 30 s neu aufbauen
-        if !simulation, regler.pulsFehlt, jetzt.timeIntervalSince(letzteVerbindung) > 30, let token {
-            letzteVerbindung = jetzt
-            strom.start(token: token)
-        }
         if jetzt.timeIntervalSince(letzterSchritt) > 15 { schrittfrequenz = nil; tempo = nil }
 
         let vorher = regler.phase
@@ -259,9 +223,11 @@ final class LaufModell {
         } else if regler.pulsFehlt, !pulsWarWeg, sekunden > 40 {
             pulsWarWeg = true
             sage("Kein Puls. Der Takt bleibt gleich.")
+            meldung = "Kein Puls. Sitzen die AirPods? Prüfe in Health unter Profil > Apps > PulsTakt, ob «Herzfrequenz» lesen erlaubt ist, und stoppe andere Trainings-Apps wie Strava."
         } else if !regler.pulsFehlt, pulsWarWeg {
             pulsWarWeg = false
             sage("Puls ist wieder da.")
+            meldung = nil
         } else if regler.tonAn, !tonVorher, pause > 15, let p = regler.pulsGefiltert {
             sage(p > zielPuls ? "Etwas langsamer." : "Du kannst etwas zulegen.")
         } else if regler.tonAn, regler.amAnschlag, pause > 45 {

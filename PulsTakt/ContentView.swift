@@ -3,7 +3,6 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var modell: LaufModell
-    @Environment(\.openURL) private var oeffnen
 
     var body: some View {
         NavigationStack {
@@ -24,7 +23,6 @@ struct ContentView: View {
                     }
                 }
                 if !modell.laeuft { intervalle }
-                if !modell.laeuft { pulsoid }
                 einstellungen
                 if !modell.laeuft { netz }
                 if let datei = modell.protokoll, !modell.laeuft {
@@ -120,13 +118,14 @@ struct ContentView: View {
             if modell.laeuft {
                 modell.stopp()
             } else {
-                modell.start()
+                Task { await modell.start() }
             }
         } label: {
             Text(modell.laeuft ? "Stopp" : "Start")
                 .font(.title2.bold())
                 .frame(maxWidth: .infinity)
         }
+        .disabled(modell.startet)
     }
 
     private var intervalle: some View {
@@ -150,33 +149,6 @@ struct ContentView: View {
     }
 
     private func minuten(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
-
-    private var pulsoid: some View {
-        Section("Pulsoid") {
-            if modell.verbunden {
-                Label("Verbunden", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                Button("Trennen", role: .destructive) { modell.pulsoidTrennen() }
-            } else if modell.verbindetPulsoid {
-                if let code = modell.anmeldeCode, let url = modell.anmeldeURL {
-                    LabeledContent("Code", value: code)
-                    Button("Im Browser erlauben") { oeffnen(url) }
-                    ShareLink("Link teilen", item: url)
-                }
-                HStack {
-                    ProgressView()
-                    Text("Warte auf Freigabe …").foregroundStyle(.secondary)
-                }
-            } else {
-                TextField("Client-ID", text: $modell.clientID)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                Button("Mit Pulsoid verbinden") {
-                    Task { await modell.pulsoidVerbinden() }
-                }
-                .disabled(modell.clientID.isEmpty)
-            }
-        }
-    }
 
     private var netz: some View {
         Section("Neuronales Netz") {
@@ -217,7 +189,7 @@ struct ContentView: View {
             }
             Toggle("Ansagen", isOn: $modell.ansagen)
             Toggle("Simulation (ohne AirPods)", isOn: $modell.simulation)
-                .disabled(modell.laeuft)
+                .disabled(modell.laeuft || modell.startet)
         }
     }
 }
