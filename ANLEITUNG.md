@@ -32,4 +32,18 @@ Strava nicht gleichzeitig aufzeichnen lassen, das kann die Puls-Messung in Pulso
 Fehlt der Puls (z. B. Funkloch), bleibt der Takt stehen und die App verbindet sich neu.
 
 ## Regelung (PulsTakt/TaktRegler.swift)
-PI-Regler (kp 0.8, Nachstellzeit 60 s), höchstens 12 Schritte/min um den Grundtakt. Gehpause, wenn der erwartete Puls 15 s lang mehr als 12 über dem Ziel liegt. Nach dem Lauf kannst du ein CSV teilen und die Werte damit anpassen.
+- Still, solange der Puls passt. Der Takt kommt ab etwa 7 bpm über oder 12 bpm unter dem Ziel und hört wieder auf, wenn es passt. Die ersten 30 s spielt er als Tempo-Hilfe.
+- Ist er an, verstellt ein PI-Regler den Takt um höchstens 12 Schritte/min.
+- Gehpause, wenn der Puls 15 s lang mehr als 14 über dem Ziel liegt oder dorthin steigt.
+
+## Stehen, Anstiege, Intervalle
+- Stehen: Der Bewegungssensor merkt nach etwa 3-4 s, dass du stehst. Der Takt pausiert, die Intervalluhr auch (ausser in der Pause zwischen schnellen Stücken).
+- Anstiege: Barometer und Tempo ergeben die Steigung. Ab 4 % wird der Takt langsamer und kommt früher.
+- Intervalle: in der App einstellbar. Über dem Abbruch-Puls endet ein schnelles Stück früher.
+
+## Neuronales Netz (PulsTakt/PulsNetz.swift)
+- 13 Eingänge, 369 Gewichte, sagt den Puls in 40 s voraus.
+- Vortrainiert mit 1600 simulierten und 40 echten Läufen. Echte Laufdaten: github.com/rikluost/athlete_hr_predict, MIT-Lizenz, Copyright (c) 2021 Riku.
+- Lernt während des Laufs und danach aus deinen letzten 10 Läufen (ab etwa 6 min).
+- Benutzt wird, was in deinen letzten 3 Läufen am besten traf: dein Netz, das Startnetz oder ein einfacher Trend.
+- Alles bleibt auf dem iPhone. Die Grenzen für Gehpausen werden nicht gelernt.
