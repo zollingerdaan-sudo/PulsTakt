@@ -1,35 +1,22 @@
-# PulsTakt mit Pulsoid
+# PulsTakt
 
-Ablauf: AirPods Pro 3 > Pulsoid (iPhone-App) > Internet > PulsTakt > Beat in den AirPods.
-Du brauchst kein Xcode. Alles geht vom Windows-PC aus.
+Ablauf: AirPods Pro 3 > Apple Health (auf dem iPhone) > PulsTakt > Beat in den AirPods.
+Kein Internet, kein Abo und keine andere App nötig.
 
-## 1. Pulsoid einrichten
-1. Pulsoid auf dem iPhone installieren, Konto erstellen, AirPods Pro 3 auswählen, Start.
-2. Test: iPhone sperren, Spotify laufen lassen, nach 5 Minuten auf pulsoid.net prüfen, ob der Puls noch kommt. Wenn nicht: hier stoppen.
-3. Die Client-ID ist in der App schon eingetragen. Das Client-Secret brauchst du nicht, gib es niemandem.
+## Installieren (Windows)
+1. GitHub baut die App bei jeder Änderung: Tab «Actions», neuster grüner Lauf, unten «PulsTakt-IPA» herunterladen und entpacken.
+2. Impactor von https://github.com/claration/impactor/releases installieren (iTunes von Apple muss installiert sein).
+   Sideloadly geht nicht: Es schaltet die Health-Berechtigung nicht frei.
+3. iPhone per Kabel verbinden, in Impactor mit der Apple-ID anmelden, PulsTakt.ipa öffnen, installieren.
+4. iPhone: Einstellungen > Allgemein > VPN & Geräteverwaltung > der Apple-ID vertrauen. Entwicklermodus an.
 
-## 2. App bauen lassen
-1. Auf https://github.com/new ein **öffentliches** Repository «PulsTakt» erstellen.
-2. ZIP entpacken. Auf der Repository-Seite «uploading an existing file» wählen und den **Inhalt** des Ordners PulsTakt hineinziehen, auch den Ordner `.github`. Dann «Commit changes».
-3. Tab «Actions»: warten, bis «App bauen» grün ist, Lauf öffnen, unten «PulsTakt-IPA» herunterladen und entpacken.
-   Ist der Lauf rot: Fehlermeldung kopieren und mir schicken.
-   Fehlt die Action, wurde `.github` nicht mit hochgeladen.
+Mit einer Gratis-Apple-ID läuft die App 7 Tage und muss danach erneuert werden.
 
-## 3. Installieren
-1. Sideloadly nur von https://sideloadly.io laden und installieren.
-2. iPhone per Kabel verbinden, «Vertrauen» antippen.
-3. PulsTakt.ipa in Sideloadly ziehen, Apple-ID eingeben (am besten eine zweite), Start.
-4. iPhone: Einstellungen > Allgemein > VPN & Geräteverwaltung > der Apple-ID vertrauen.
-5. iPhone: Einstellungen > Datenschutz & Sicherheit > Entwicklermodus einschalten, neu starten.
-6. In Sideloadly das automatische Erneuern einschalten.
-
-## 4. Verbinden und laufen
-1. PulsTakt: zuerst «Simulation» einschalten und den Beat zu Hause testen.
-2. «Mit Pulsoid verbinden», im Browser erlauben, zurück in die App.
-3. Vor jedem Lauf: Pulsoid starten, Spotify starten, dann in PulsTakt auf Start. Bildschirm sperren.
-
-Strava nicht gleichzeitig aufzeichnen lassen, das kann die Puls-Messung in Pulsoid stoppen.
-Fehlt der Puls (z. B. Funkloch), bleibt der Takt stehen und die App verbindet sich neu.
+## Laufen
+1. AirPods einsetzen, Spotify starten, in PulsTakt auf Start. Beim ersten Mal in Health alles erlauben.
+2. Der Puls erscheint nach einigen Sekunden bis etwa einer Minute. Dann Bildschirm sperren.
+3. Keine andere Trainings-App gleichzeitig laufen lassen (Strava, Fitness): iOS erlaubt nur ein Training.
+4. Läufe ab 3 Minuten werden in Health gespeichert, kürzere Tests nicht.
 
 ## Regelung (PulsTakt/TaktRegler.swift)
 - Still, solange der Puls passt. Der Takt kommt ab etwa 7 bpm über oder 12 bpm unter dem Ziel und hört wieder auf, wenn es passt. Die ersten 30 s spielt er als Tempo-Hilfe.

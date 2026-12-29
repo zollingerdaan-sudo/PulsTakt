@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSHealthShareUsageDescription</key>
+	<string>PulsTakt liest deinen Puls, um den Schritt-Takt anzupassen.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>PulsTakt startet ein Training, damit die AirPods den Puls messen, und speichert den Lauf.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>PulsTakt misst deine Schrittfrequenz.</string>
 	<key>UIBackgroundModes</key>
