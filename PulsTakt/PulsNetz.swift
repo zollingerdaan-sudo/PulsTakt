@@ -1,9 +1,9 @@
 import Foundation
 
-/// Kleines neuronales Netz (13 -> 16 -> 8 -> 1, tanh). Sagt voraus, um wie viel
+/// Kleines neuronales Netz (15 -> 16 -> 8 -> 1, tanh). Sagt voraus, um wie viel
 /// sich der Puls in den nächsten 40 s ändert (Ausgang in 10 bpm).
 struct PulsNetz: Codable {
-    static let schichten = [13, 16, 8, 1]
+    static let schichten = [15, 16, 8, 1]
     static var anzahl: Int {
         zip(schichten, schichten.dropFirst()).reduce(0) { $0 + ($1.0 + 1) * $1.1 }
     }
@@ -73,7 +73,8 @@ struct Verlaufsdaten {
         rein(&puls, p); rein(&takt, t); rein(&tempo, v); rein(&hoehe, h)
     }
 
-    var eingaenge: [Double]? {
+    /// `zielwert`: wohin der Puls laut Formmodell strebt, `tagesform`: Abweichung heute in bpm.
+    func eingaenge(zielwert: Double?, tagesform: Double) -> [Double]? {
         guard puls.count >= 30, let p = puls.last, let h = hoehe.last else { return nil }
         func mittel(_ a: [Double], _ n: Int) -> Double { let s = a.suffix(n); return s.reduce(0, +) / Double(s.count) }
         let x = [(p - 150) / 25,
@@ -88,7 +89,9 @@ struct Verlaufsdaten {
                  Double(min(sekunden, 3600)) / 1800 - 1,
                  (p - pulsLang) / 15,
                  (mittel(tempo, 15) - tempoLang) / 0.5,
-                 (mittel(takt, 15) - taktLang) / 15]
+                 (mittel(takt, 15) - taktLang) / 15,
+                 zielwert.map { ($0 - p) / 15 } ?? 0,
+                 tagesform / 8]
         return x.map { max(-3, min(3, $0)) }
     }
 }
@@ -102,7 +105,7 @@ struct Lernmodell: Codable {
     static let maxLaeufe = 10
 
     /// Nach Änderungen am Training erhöhen, dann beginnt das Lernen neu.
-    static let aktuelleVersion = 3
+    static let aktuelleVersion = 4
     private(set) var version = Lernmodell.aktuelleVersion
 
     private(set) var eigen: PulsNetz
@@ -117,6 +120,7 @@ struct Lernmodell: Codable {
     private var letzteLage = 0
     private var summeTrend = 0.0, summeStart = 0.0, summeEigen = 0.0
     private var zufall: UInt64 = 88172645463325252
+    private var ziehen: [Double] = []           // aufsummierte Gewichte der früheren Läufe
     private enum CodingKeys: String, CodingKey { case version, eigen, laeufe }
 
     enum Quelle: String { case mischung = "Startnetz + Trend", trend = "einfacher Trend", start = "Startnetz", eigen = "dein Netz" }
@@ -126,7 +130,8 @@ struct Lernmodell: Codable {
     var quelle: Quelle {
         let l = laeufe.suffix(3)
         guard !l.isEmpty else { return .mischung }
-        func summe(_ f: (Lauf) -> Double) -> Double { l.reduce(0) { $0 + f($1) } }
+        // Der neuste Lauf zählt am meisten (1 : 2 : 3)
+        func summe(_ f: (Lauf) -> Double) -> Double { l.enumerated().reduce(0) { $0 + Double($1.offset + 1) * f($1.element) } }
         let werte: [(Quelle, Double)] = [(.eigen, summe { $0.fehlerEigen }), (.start, summe { $0.fehlerStart }),
                                          (.trend, summe { $0.fehlerTrend })]
         return werte.min { $0.1 < $1.1 }!.0
@@ -135,7 +140,12 @@ struct Lernmodell: Codable {
     /// Einfacher Trend: Anstieg der letzten 20 s fortgesetzt (in 10 bpm).
     static func trend(_ x: [Double]) -> Double { 0.75 * x[1] }
 
-    mutating func laufBeginnt() { offen = []; neue = []; summeTrend = 0; summeStart = 0; summeEigen = 0 }
+    mutating func laufBeginnt(am datum: Date) {
+        offen = []; neue = []; summeTrend = 0; summeStart = 0; summeEigen = 0
+        // Neuere Läufe werden beim Üben öfter gezogen, der laufende (Gewicht 1) am meisten
+        var s = 0.0
+        ziehen = laeufe.map { s += Formmodell.gewicht($0.datum, bei: datum); return s }
+    }
 
     /// Einmal pro Sekunde mit aktuellem Puls. Liefert den erwarteten Puls in 40 s.
     /// `lage`: 0 joggen, 1 gehen, 2 stehen, 3 schnell. Wechselt sie, werden offene
@@ -171,12 +181,14 @@ struct Lernmodell: Codable {
     }
 
     mutating func laufEndet(am datum: Date, nacharbeiten: Bool = true) {
-        guard neue.count >= 60 else { laufBeginnt(); return }      // unter ~5 min nicht werten
+        guard neue.count >= 60 else { laufBeginnt(am: datum); return }      // unter ~5 min nicht werten
         let n = Double(neue.count) / 10
         laeufe.append(Lauf(datum: datum, fehlerTrend: summeTrend / n, fehlerStart: summeStart / n, fehlerEigen: summeEigen / n, beispiele: neue))
         if laeufe.count > Self.maxLaeufe { laeufe.removeFirst() }
+        var s = 0.0
+        ziehen = laeufe.map { s += Formmodell.gewicht($0.datum, bei: datum); return s }
         if nacharbeiten { for _ in 0..<(neue.count * 3) { lerne() } }
-        laufBeginnt()
+        laufBeginnt(am: datum)
     }
 
     /// Ein kleiner Lernschritt: neuestes Beispiel plus 7 zufällige aus den letzten Läufen.
@@ -185,8 +197,9 @@ struct Lernmodell: Codable {
         var g = [Double](repeating: 0, count: eigen.gewichte.count)
         eigen.gradient(letztes.x, ziel: letztes.y, in: &g)
         for _ in 0..<7 {
-            let k = Int(naechste() % UInt64(laeufe.count + 1))
-            let quelle = k < laeufe.count ? laeufe[k].beispiele : neue
+            let z = Double(naechste() % 1_000_000) / 1_000_000 * ((ziehen.last ?? 0) + 1)
+            let k = ziehen.firstIndex { z < $0 }
+            let quelle = k.map { laeufe[$0].beispiele } ?? neue
             let b = quelle[Int(naechste() % UInt64(quelle.count))]
             eigen.gradient(b.x, ziel: b.y, in: &g)
         }

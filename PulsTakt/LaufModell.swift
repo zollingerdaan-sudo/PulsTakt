@@ -12,7 +12,7 @@ struct Punkt: Identifiable {
 final class LaufModell {
 
     // Einstellungen (bleiben gespeichert)
-    var zielPuls: Double { didSet { sichern(); regler.e.zielPuls = zielPuls } }
+    var zielPuls: Double { didSet { sichern(); regler.e.zielPuls = zielHeute } }
     var grundTakt: Double { didSet { sichern(); regler.e.grundTakt = grundTakt } }
     var lautstaerke: Double { didSet { sichern() } }
     var ansagen: Bool { didSet { sichern() } }
@@ -41,6 +41,10 @@ final class LaufModell {
     private(set) var uhrwerk: Intervalluhr?
     private(set) var vorhersage: Double?      // erwarteter Puls in 40 s
     private(set) var lernmodell = Lernmodell()
+    private(set) var form = Formmodell()
+    /// Nach zwei Wochen Pause ist das Ziel für einen Lauf etwas tiefer.
+    private(set) var zielAbzug = 0.0
+    var zielHeute: Double { zielPuls - zielAbzug }
     var meldung: String?
 
     @ObservationIgnored private let ton = TaktTon()
@@ -62,6 +66,7 @@ final class LaufModell {
     @ObservationIgnored private var letzterSchritt = Date.distantPast
     @ObservationIgnored private var letzteAnsage = Date.distantPast
     @ObservationIgnored private var pulsWarWeg = false
+    @ObservationIgnored private var formAngesagt = false
     @ObservationIgnored private var zeilen: [String] = []
 
     init() {
@@ -84,6 +89,9 @@ final class LaufModell {
            m.eigen.gewichte.count == PulsNetz.anzahl {
             lernmodell = m
         }
+        if let d = try? Data(contentsOf: Self.formDatei), let f = try? JSONDecoder().decode(Formmodell.self, from: d) {
+            form = f
+        }
         training.beiPuls = { [weak self] bpm in
             MainActor.assumeIsolated { self?.neuerPuls(bpm) }
         }
@@ -101,18 +109,23 @@ final class LaufModell {
         defer { startet = false }
         meldung = nil
 
+        startzeit = Date()
+        form.laufBeginnt(am: startzeit)
+        let pause = simulation ? 0 : form.tagePause ?? 0
+        zielAbzug = pause >= 14 ? 4 : 0
+        formAngesagt = false
         var e = TaktRegler.Einstellungen()
-        e.zielPuls = zielPuls
+        e.zielPuls = zielHeute
         e.grundTakt = grundTakt
         regler = TaktRegler(e)
         puls = nil; schrittfrequenz = nil; distanz = 0; sekunden = 0
         verlauf = []; protokoll = nil
         vorhersage = nil; daten = Verlaufsdaten(); tempo = nil; hoehe = 0
-        lernmodell.laufBeginnt()
+        lernmodell.laufBeginnt(am: startzeit)
         stehmelder = Stehmelder(); ruck = 1; steigungsmesser = Steigungsmesser(); steigung = 0
         letzterBerg = .distantPast; simSteht = false
         uhrwerk = plan.aktiv ? Intervalluhr(plan) : nil
-        zeilen = ["sekunde;puls_roh;puls_gefiltert;takt;schrittfrequenz;phase;ton;vorhersage_40s;tempo_ms;hoehe_m;steigung;steht;ruck_g"]
+        zeilen = ["sekunde;puls_roh;puls_gefiltert;takt;schrittfrequenz;phase;ton;vorhersage_40s;tempo_ms;hoehe_m;steigung;steht;ruck_g;tagesform;zielwert"]
         pulsWarWeg = false
 
         do {
@@ -120,6 +133,7 @@ final class LaufModell {
             if !simulation { try await training.start() }
         } catch {
             ton.stopp()
+            zielAbzug = 0
             meldung = "Start fehlgeschlagen: \(error.localizedDescription)"
             return
         }
@@ -137,7 +151,8 @@ final class LaufModell {
         }
         RunLoop.main.add(t, forMode: .common)
         uhr = t
-        sage("Los geht's. Locker einlaufen.")
+        sage(pause >= 10 ? "Los geht's. Dein letzter Lauf war vor \(Int(pause)) Tagen. Heute besonders locker."
+                         : "Los geht's. Locker einlaufen.")
     }
 
     func stopp() {
@@ -149,8 +164,10 @@ final class LaufModell {
         bewegung.stopDeviceMotionUpdates()
         if !simulation {
             lernmodell.laufEndet(am: startzeit)
+            form.laufEndet(am: startzeit)
             netzSpeichern()
         }
+        zielAbzug = 0
         ton.stopp()
         if !simulation { training.stopp() }
         protokollSpeichern()
@@ -185,15 +202,24 @@ final class LaufModell {
 
         let tonVorher = regler.tonAn, bergVorher = regler.bergauf
         vorhersage = simulation ? nil : vorhersagen(steht: steht)
+        // Schlechter Tag oder lange Pause: 3 bpm früher bremsen
+        let vorsichtig = !simulation && form.tagesform > 4 && (form.tagesformSicher || (form.tagePause ?? 0) > 9)
+        regler.e.tonAnOben = vorsichtig ? 4 : 7
+        regler.e.tonAusOben = vorsichtig ? 1 : 3
         regler.schritt(dt: dt, schrittfrequenz: schrittfrequenz, vorhersage: vorhersage, lage: lage)
         ton.setze(takt: regler.takt, lautstaerke: lautstaerke, klickt: regler.tonAn)
         ton.neuStartenFallsNoetig()
         if !ereignisse.isEmpty {
             intervallAnsagen(ereignisse)
         } else if regler.bergauf, !bergVorher, !steht, regler.phase == .joggen || regler.phase == .einlaufen,
-                  let p = regler.pulsGefiltert, p > zielPuls - 5, jetzt.timeIntervalSince(letzterBerg) > 60 {
+                  let p = regler.pulsGefiltert, p > zielHeute - 5, jetzt.timeIntervalSince(letzterBerg) > 60 {
             letzterBerg = jetzt
             sage("Es geht bergauf. Kleinere Schritte.")
+        } else if !steht, !formAngesagt, !simulation, form.tagesformSicher, jetzt.timeIntervalSince(letzteAnsage) > 10 {
+            formAngesagt = true
+            let f = Int(form.tagesform.rounded())
+            sage(f >= 4 ? "Tagesform: Dein Puls ist heute \(f) höher als sonst. Lauf es locker an."
+                 : f <= -4 ? "Gute Tagesform. Dein Puls ist \(-f) tiefer als sonst." : "Tagesform normal.")
         } else if !steht {
             ansagenPruefen(vorher: vorher, tonVorher: tonVorher, jetzt: jetzt)
         }
@@ -204,11 +230,16 @@ final class LaufModell {
         zeilen.append([String(sekunden), text(puls), text(regler.pulsGefiltert), text(regler.takt),
                        text(schrittfrequenz), regler.phase.rawValue, regler.tonAn ? "1" : "0",
                        text(vorhersage), text(tempo), text(hoehe),
-                       text(steigung), steht ? "1" : "0", String(format: "%.2f", ruck)].joined(separator: ";"))
+                       text(steigung), steht ? "1" : "0", String(format: "%.2f", ruck),
+                       simulation ? "" : text(form.tagesform), simulation ? "" : text(form.zielwert)].joined(separator: ";"))
         if zeilen.count % 60 == 0 {
             protokollSpeichern()
             // Falls die App vor dem Stopp beendet wird, ist der Lauf trotzdem gelernt.
-            if !simulation { netzSpeichern(lernmodell.zwischenstand(am: startzeit)) }
+            if !simulation {
+                var f = form
+                f.laufEndet(am: startzeit)
+                netzSpeichern(lernmodell.zwischenstand(am: startzeit), form: f)
+            }
         }
     }
 
@@ -229,7 +260,7 @@ final class LaufModell {
             sage("Puls ist wieder da.")
             meldung = nil
         } else if regler.tonAn, !tonVorher, pause > 15, let p = regler.pulsGefiltert {
-            sage(p > zielPuls ? "Etwas langsamer." : "Du kannst etwas zulegen.")
+            sage(p > zielHeute ? "Etwas langsamer." : "Du kannst etwas zulegen.")
         } else if regler.tonAn, regler.amAnschlag, pause > 45 {
             sage("Kleinere Schritte.")
         }
@@ -273,21 +304,26 @@ final class LaufModell {
         // Ohne Tempo vom Schrittzähler: grob aus der Schrittfrequenz schätzen
         let v = steht ? 0 : tempo ?? (schritte > 125 ? schritte / 156 * 2.2 : schritte / 112 * 1.35)
         daten.neu(puls: p, takt: schritte, tempo: v, hoehe: hoehe)
+        form.neu(puls: p, tempo: v, hoehe: hoehe, gemessen: tempo != nil)
         let lage = steht ? 2 : regler.phase == .schnell ? 3 : regler.phase == .gehen ? 1 : 0
-        return lernmodell.schritt(zeit: sekunden, puls: p, eingaenge: daten.eingaenge, lage: lage, start: startNetz)
+        return lernmodell.schritt(zeit: sekunden, puls: p, eingaenge: daten.eingaenge(zielwert: form.zielwert, tagesform: form.tagesform), lage: lage, start: startNetz)
     }
 
-    private static var netzDatei: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("pulsnetz.json")
-    }
+    private static var ordner: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    private static var netzDatei: URL { ordner.appendingPathComponent("pulsnetz.json") }
+    private static var formDatei: URL { ordner.appendingPathComponent("form.json") }
 
-    private func netzSpeichern(_ stand: Lernmodell? = nil) {
-        do { try JSONEncoder().encode(stand ?? lernmodell).write(to: Self.netzDatei, options: .atomic) }
+    private func netzSpeichern(_ stand: Lernmodell? = nil, form f: Formmodell? = nil) {
+        do {
+            try JSONEncoder().encode(stand ?? lernmodell).write(to: Self.netzDatei, options: .atomic)
+            try JSONEncoder().encode(f ?? form).write(to: Self.formDatei, options: .atomic)
+        }
         catch { meldung = "Netz nicht gespeichert: \(error.localizedDescription)" }
     }
 
     func netzZuruecksetzen() {
         lernmodell = Lernmodell()
+        form = Formmodell()
         netzSpeichern()
     }
 
@@ -330,8 +366,7 @@ final class LaufModell {
     private func protokollSpeichern() {
         let name = DateFormatter()
         name.dateFormat = "yyyy-MM-dd_HH-mm"
-        let ordner = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let datei = ordner.appendingPathComponent("Lauf_\(name.string(from: startzeit)).csv")
+        let datei = Self.ordner.appendingPathComponent("Lauf_\(name.string(from: startzeit)).csv")
         do {
             try zeilen.joined(separator: "\n").write(to: datei, atomically: true, encoding: .utf8)
             protokoll = datei

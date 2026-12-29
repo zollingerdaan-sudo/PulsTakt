@@ -46,6 +46,7 @@ struct ContentView: View {
             if modell.laeuft {
                 if let intervall { Text(intervall).font(.title3.bold()).monospacedDigit() }
                 Text(tonText).font(.subheadline).foregroundStyle(.secondary)
+                Text(formText).font(.subheadline).foregroundStyle(.secondary)
                 if modell.regler.bergauf {
                     Label("Bergauf, \(Int(modell.steigung.rounded())) %", systemImage: "arrow.up.right")
                         .font(.subheadline)
@@ -82,6 +83,15 @@ struct ContentView: View {
         return "\(ton)  ·  in 40 s etwa \(Int(v.rounded())) bpm"
     }
 
+    private var formText: String {
+        if modell.simulation { return "Simulation" }
+        let ziel = modell.zielAbzug > 0 ? "Ziel heute \(Int(modell.zielHeute)) (nach Pause)  ·  " : ""
+        guard modell.form.laeufe.count >= 3 else { return ziel + "Tagesform ab dem 4. Lauf" }
+        guard modell.form.tagesformSicher else { return ziel + "Tagesform wird gemessen" }
+        let f = Int(modell.form.tagesform.rounded())
+        return ziel + (abs(f) < 4 ? "Tagesform normal" : f > 0 ? "Puls heute \(f) höher als sonst" : "Puls heute \(-f) tiefer als sonst")
+    }
+
     private var pulsText: String {
         guard modell.laeuft, !modell.regler.pulsFehlt, let puls = modell.puls else { return "–" }
         return "\(Int(puls.rounded()))"
@@ -105,7 +115,7 @@ struct ContentView: View {
                 LineMark(x: .value("Minute", Double(punkt.id) / 60),
                          y: .value("Puls", punkt.puls))
             }
-            RuleMark(y: .value("Ziel", modell.zielPuls))
+            RuleMark(y: .value("Ziel", modell.zielHeute))
                 .foregroundStyle(.green)
         }
         .chartYScale(domain: 60...210)
@@ -174,7 +184,7 @@ struct ContentView: View {
                 }
                 .frame(height: 160)
                 LabeledContent("Benutzt wird", value: modell.lernmodell.quelle.rawValue)
-                Button("Netz zurücksetzen", role: .destructive) { modell.netzZuruecksetzen() }
+                Button("Gelerntes zurücksetzen", role: .destructive) { modell.netzZuruecksetzen() }
             }
         }
     }
