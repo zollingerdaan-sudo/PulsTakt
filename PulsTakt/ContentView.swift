@@ -23,6 +23,7 @@ struct ContentView: View {
                 }
                 if !modell.laeuft { pulsoid }
                 einstellungen
+                if !modell.laeuft { netz }
                 if let datei = modell.protokoll, !modell.laeuft {
                     Section { ShareLink("Protokoll (CSV) teilen", item: datei) }
                 }
@@ -41,11 +42,20 @@ struct ContentView: View {
                 wert(modell.laeuft ? "\(Int(modell.regler.takt.rounded()))" : "–", "Takt/min")
                 wert(modell.schrittfrequenz.map { "\(Int($0.rounded()))" } ?? "–", "Schritte/min")
             }
+            if modell.laeuft {
+                Text(tonText).font(.subheadline).foregroundStyle(.secondary)
+            }
             Text("\(zeit)  ·  \(String(format: "%.2f", modell.distanz / 1000)) km")
                 .monospacedDigit()
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
+    }
+
+    private var tonText: String {
+        let ton = modell.regler.tonAn ? "Takt an" : "Still, Puls passt"
+        guard let v = modell.vorhersage else { return ton }
+        return "\(ton)  ·  in 40 s etwa \(Int(v.rounded())) bpm"
     }
 
     private var pulsText: String {
@@ -116,6 +126,32 @@ struct ContentView: View {
                     Task { await modell.pulsoidVerbinden() }
                 }
                 .disabled(modell.clientID.isEmpty)
+            }
+        }
+    }
+
+    private var netz: some View {
+        Section("Neuronales Netz") {
+            let laeufe = modell.lernmodell.laeufe
+            if laeufe.isEmpty {
+                Text("Startet mit simulierten Läufen. Ab deinem ersten Lauf über 5 min lernt es dazu.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text("Fehler der 40-s-Vorhersage pro Lauf (bpm)").font(.footnote).foregroundStyle(.secondary)
+                Chart {
+                    ForEach(Array(laeufe.enumerated()), id: \.offset) { nr, lauf in
+                        LineMark(x: .value("Lauf", nr + 1), y: .value("bpm", lauf.fehlerStart),
+                                 series: .value("Netz", "Startnetz"))
+                            .foregroundStyle(by: .value("Netz", "Startnetz"))
+                        LineMark(x: .value("Lauf", nr + 1), y: .value("bpm", lauf.fehlerEigen),
+                                 series: .value("Netz", "Dein Netz"))
+                            .foregroundStyle(by: .value("Netz", "Dein Netz"))
+                    }
+                    .symbol(.circle)
+                }
+                .frame(height: 160)
+                LabeledContent("Benutzt wird", value: modell.lernmodell.eigenAktiv ? "dein Netz" : "das Startnetz")
+                Button("Netz zurücksetzen", role: .destructive) { modell.netzZuruecksetzen() }
             }
         }
     }

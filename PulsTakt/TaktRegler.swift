@@ -2,7 +2,8 @@ import Foundation
 
 /// Regelt den Schritt-Takt (Schritte pro Minute) nach dem Puls.
 ///
-/// Fein:  PI-Regler verstellt den Takt um höchstens ±`bereich` um den Grundtakt.
+/// Still: Solange Puls und Vorhersage im guten Bereich sind, gibt es keinen Ton.
+/// Fein:  Sonst verstellt ein PI-Regler den Takt um höchstens ±`bereich` um den Grundtakt.
 /// Grob:  Reicht das nicht, schaltet er auf Gehen um, bis der Puls unten ist.
 ///
 /// Reine Rechenlogik ohne Apple-Frameworks. `schritt` wird 1x pro Sekunde aufgerufen.
@@ -15,20 +16,27 @@ struct TaktRegler {
         var grundTakt = 156.0         // Schritte/min (156 = 2.6 Hz)
         var gehTakt = 112.0           // Schritte/min
         var bereich = 12.0            // max. Abweichung vom Grundtakt
-        var gehenAb = 12.0            // so viel über Ziel -> Gehen
-        var joggenAb = 14.0           // so viel unter Ziel -> wieder joggen
+        var gehenAb = 14.0            // so viel über Ziel -> Gehen
+        var joggenAb = 8.0            // so viel unter Ziel -> wieder joggen
 
         // PI-Regler für den Takt
         var kp = 0.8                  // Schritte/min pro bpm
         var tn = 60.0                 // Nachstellzeit in s
-        // Der D-Anteil macht den Takt nur unruhig. Der Puls-Trend wird darum
-        // für den Entscheid «Gehen» benutzt: Puls, der in `vorschau` s zu erwarten ist.
-        var vorschau = 20.0           // s
+        var gewichtVorhersage = 0.5   // Regelgrösse = Mischung aus Puls und Vorhersage
+
+        // Ton: an, sobald der Puls daneben ist, aus, wenn er wieder passt (Hysterese)
+        var tonAnOben = 7.0           // bpm über Ziel
+        var tonAusOben = 3.0
+        var tonAnUnten = 12.0         // bpm unter Ziel
+        var tonAusUnten = 6.0
+        var tonVerzoegerung = 8.0     // s
+        var startTon = 30.0           // s Takt als Tempo-Hilfe am Anfang
+        var gehTon = 10.0             // s Gehtakt nach dem Umschalten
         var totband = 2.0             // bpm
         var maxAenderung = 0.3        // Schritte/min pro Sekunde
 
         var maxEinlaufen = 300.0      // s
-        var minGehen = 60.0           // s
+        var minGehen = 40.0           // s
         var schonzeit = 45.0          // s nach Gehpause ohne Beschleunigen
         var pulsVeraltetNach = 20.0   // s
     }
@@ -41,6 +49,9 @@ struct TaktRegler {
     /// Der Takt ist am unteren Anschlag und der Puls trotzdem zu hoch.
     private(set) var amAnschlag = false
 
+    /// Soll der Takt gerade zu hören sein?
+    private(set) var tonAn = true
+    private var zeitTonWechsel = 0.0
     private var rohwerte: [Double] = []
     private var steigung = 0.0        // bpm pro s, geglättet
     private var iAnteil = 0.0
@@ -65,7 +76,8 @@ struct TaktRegler {
     }
 
     /// `schrittfrequenz`: gemessene Schritte/min, nil = unbekannt.
-    mutating func schritt(dt: Double, schrittfrequenz: Double?) {
+    /// `vorhersage`: erwarteter Puls in 40 s, nil = Trend verwenden.
+    mutating func schritt(dt: Double, schrittfrequenz: Double?, vorhersage: Double? = nil) {
         alter += dt
         zeitInPhase += dt
         schonRest = max(0, schonRest - dt)
@@ -73,28 +85,34 @@ struct TaktRegler {
 
         // Ohne aktuellen Puls: Takt einfrieren, nicht blind weiterregeln.
         guard !pulsFehlt, let puls = filtern(dt) else {
+            if zeitInPhase > e.startTon { tonAn = false }
             zeitZuHoch = 0; zeitAnschlag = 0; amAnschlag = false
             return
         }
 
         if phase == .gehen {
+            tonAn = zeitInPhase <= e.gehTon
             if zeitInPhase >= e.minGehen, puls <= e.zielPuls - e.joggenAb {
                 wechsle(.joggen)
                 iAnteil = max(-e.bereich, min(iAnteil, 0) - 2)   // etwas ruhiger weiter
                 takt = e.grundTakt + iAnteil
                 schonRest = e.schonzeit
+                tonAn = false
             }
             return
         }
 
         // Sicherung: deutlich zu hoch -> gehen
-        let erwartet = puls + max(0, steigung) * e.vorschau
-        zeitZuHoch = erwartet > e.zielPuls + e.gehenAb ? zeitZuHoch + dt : 0
+        // Gehen nur, wenn auch der Puls selbst schon über dem Ziel ist, nicht allein auf Verdacht.
+        let erwartet = vorhersage ?? puls + max(-15, min(15, steigung * 20))
+        let gehen = puls > e.zielPuls + e.gehenAb || (puls > e.zielPuls + 5 && erwartet > e.zielPuls + e.gehenAb)
+        zeitZuHoch = gehen ? zeitZuHoch + dt : 0
         amAnschlag = takt <= e.grundTakt - e.bereich + 0.5 && puls > e.zielPuls + 5
         zeitAnschlag = amAnschlag ? zeitAnschlag + dt : 0
         if zeitZuHoch >= 15 || zeitAnschlag >= 90 {
             wechsle(.gehen)
             takt = e.gehTakt
+            tonAn = true
             return
         }
 
@@ -102,8 +120,13 @@ struct TaktRegler {
             wechsle(.joggen)
         }
 
+        // Regelgrösse: Mischung aus jetzigem und erwartetem Puls
+        let mix = puls + e.gewichtVorhersage * (erwartet - puls)
+        tonPruefen(mix - e.zielPuls, dt: dt, schrittfrequenz: schrittfrequenz)
+        guard tonAn else { return }
+
         // Regelabweichung mit Totband (positiv = Puls zu tief)
-        let roh = e.zielPuls - puls
+        let roh = e.zielPuls - mix
         let fehler = abs(roh) <= e.totband ? 0 : roh - (roh > 0 ? e.totband : -e.totband)
 
         let ohneBeschleunigen = phase == .einlaufen || schonRest > 0
@@ -121,6 +144,26 @@ struct TaktRegler {
         let soll = e.grundTakt + max(-e.bereich, min(oben, u))
         let schrittweite = e.maxAenderung * dt
         takt += max(-schrittweite, min(schrittweite, soll - takt))
+    }
+
+    /// `daneben`: Abweichung vom Ziel in bpm, positiv = zu hoch.
+    private mutating func tonPruefen(_ daneben: Double, dt: Double, schrittfrequenz: Double?) {
+        if phase == .einlaufen, zeitInPhase <= e.startTon { tonAn = true; return }
+        // Zu tief zählt beim Einlaufen und direkt nach einer Gehpause nicht.
+        let tiefZaehlt = phase == .joggen && schonRest == 0
+        let soll = tonAn
+            ? daneben > e.tonAusOben || (tiefZaehlt && daneben < -e.tonAusUnten)
+            : daneben > e.tonAnOben || (tiefZaehlt && daneben < -e.tonAnUnten)
+        zeitTonWechsel = soll == tonAn ? 0 : zeitTonWechsel + dt
+        guard zeitTonWechsel >= e.tonVerzoegerung else { return }
+        zeitTonWechsel = 0
+        tonAn = soll
+        if soll {
+            // Beim eigenen Schritt abholen statt bei einem fremden Takt
+            let eigen = max(-e.bereich, min(e.bereich, (schrittfrequenz ?? takt) - e.grundTakt))
+            takt = e.grundTakt + eigen
+            iAnteil = eigen
+        }
     }
 
     private mutating func wechsle(_ neu: Phase) {
