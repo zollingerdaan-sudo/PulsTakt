@@ -20,6 +20,8 @@ jobs:
         run: |
           mkdir Payload
           cp -R build/Release-iphoneos/PulsTakt.app Payload/
+          codesign --force --sign - --entitlements PulsTakt.entitlements --generate-entitlement-der Payload/PulsTakt.app
+          codesign -d --entitlements - Payload/PulsTakt.app | grep com.apple.developer.healthkit
           zip -qry PulsTakt.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
