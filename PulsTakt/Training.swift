@@ -11,7 +11,7 @@ final class Training: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilderDe
             switch self {
             case .nichtVerfuegbar: return "Apple Health ist auf diesem Gerät nicht verfügbar."
             case .berechtigungFehlt:
-                return "Der App fehlt die Health-Berechtigung. Sie muss mit Impactor installiert werden, nicht mit Sideloadly."
+                return "Der App fehlt die Health-Berechtigung. Sie muss mit iloader installiert werden, nicht mit Sideloadly."
             }
         }
     }
