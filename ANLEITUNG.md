@@ -29,9 +29,15 @@ Mit einer Gratis-Apple-ID läuft die App 7 Tage und muss danach erneuert werden.
 - Anstiege: Barometer und Tempo ergeben die Steigung. Ab 4 % wird der Takt langsamer und kommt früher.
 - Intervalle: in der App einstellbar. Über dem Abbruch-Puls endet ein schnelles Stück früher.
 
+## Tagesform, Fortschritt, Pausen (PulsTakt/Form.swift)
+- Lernt, welcher Puls bei welchem Tempo für dich normal ist. Nach 7 Tagen zählt ein Lauf nur noch halb, so folgt der Normalwert deinem Fortschritt.
+- Misst ab dem 4. Lauf in den ersten etwa 7 Minuten (davon 5 min Joggen), wie weit dein Puls heute abweicht, und sagt es an. Hitze, Schlaf, Stress oder ein anderer Platz fürs Handy wirken auch.
+- Nach mehr als 4 Tagen ohne Lauf erwartet es einen höheren Puls (nach 14 Tagen etwa 6 bpm). Ab 14 Tagen ist das Ziel für einen Lauf 4 bpm tiefer.
+- Liegt der Puls heute mehr als 4 bpm höher als sonst, kommt der Takt 3 bpm früher.
+
 ## Neuronales Netz (PulsTakt/PulsNetz.swift)
-- 13 Eingänge, 369 Gewichte, sagt den Puls in 40 s voraus.
-- Vortrainiert mit 1600 simulierten und 40 echten Läufen. Echte Laufdaten: github.com/rikluost/athlete_hr_predict, MIT-Lizenz, Copyright (c) 2021 Riku.
-- Lernt während des Laufs und danach aus deinen letzten 10 Läufen (ab etwa 6 min).
+- 15 Eingänge, darunter Tagesform und erwarteter Zielpuls, 401 Gewichte, sagt den Puls in 40 s voraus.
+- Vortrainiert mit 1620 simulierten und 40 echten Läufen. Echte Laufdaten: github.com/rikluost/athlete_hr_predict, MIT-Lizenz, Copyright (c) 2021 Riku.
+- Lernt während des Laufs und danach aus deinen letzten 10 Läufen (ab etwa 6 min). Neuere Läufe übt es öfter.
 - Benutzt wird, was in deinen letzten 3 Läufen am besten traf: dein Netz, das Startnetz oder ein einfacher Trend.
 - Alles bleibt auf dem iPhone. Die Grenzen für Gehpausen werden nicht gelernt.
